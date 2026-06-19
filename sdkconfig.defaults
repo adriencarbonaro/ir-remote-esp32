@@ -1,0 +1,2 @@
+# Keep the console on the default UART so `idf.py monitor` works out of the box.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y

@@ -1,64 +1,100 @@
-# IR capture — AC remote reverse engineering
+# Networked IR blaster — AC control (ESP-IDF)
 
-ESP-IDF firmware that captures the raw pulse timings of an AC remote with a 38 kHz
-IR receiver and prints them over serial. First step toward decoding the protocol.
+ESP-IDF firmware that **learns** raw IR frames from an AC remote, stores them in
+NVS, and **re-transmits** them through an IR LED — exposed over WiFi via a small
+HTTP API and web page. Raw record-&-replay, so it works regardless of the AC's
+protocol (handy since Blyss/Castorama units are unbranded OEM).
+
+> For the higher-level "proper thermostat in Home Assistant" route via ESPHome,
+> see [docs/ac-network-control-plan.md](docs/ac-network-control-plan.md). This
+> project is the full DIY ESP-IDF alternative.
 
 ## Hardware
 
-Use a **38 kHz demodulating IR receiver** (VS1838B, TSOP38238, TSOP4838 — 3 pins).
-A reflective LM393 obstacle-sensor board will **not** work: it doesn't demodulate
-the carrier and can't recover the remote's data.
+Use a **38 kHz demodulating IR receiver** (VS1838B / TSOP38238 — 3-pin). A
+reflective LM393 obstacle sensor will **not** work (no carrier demodulation).
 
-| Receiver pin | ESP32   |
-|--------------|---------|
-| VCC          | 3V3     |
-| GND          | GND     |
-| OUT          | GPIO 4  |
+| Function | Part | ESP32 |
+|----------|------|-------|
+| Receive (learn) | VS1838B / TSOP38238 OUT | GPIO 14 |
+| Transmit (send) | IR LED 940 nm via **NPN transistor** (2N2222) + ~100 Ω resistor | GPIO 4 |
+| Power | VCC / GND | 3V3 / GND |
 
-OUT idles HIGH (~3.3 V) and pulses LOW under IR. No external pull-up needed.
-To use a different pin, change `IR_RX_GPIO` in [main/ir_capture.c](main/ir_capture.c).
-Avoid strapping pins (0/2/12/15 on the classic ESP32).
+Drive the IR LED through a transistor (GPIO high → transistor on → LED on); a bare
+GPIO can't source enough current for useful range. Change `IR_RX_GPIO` /
+`IR_TX_GPIO` in [main/ir_blaster.c](main/ir_blaster.c) to match your wiring.
+
+## Configure
+
+Edit the top of [main/ir_blaster.c](main/ir_blaster.c):
+
+```c
+#define WIFI_SSID  "YOUR_WIFI_SSID"
+#define WIFI_PASS  "YOUR_WIFI_PASSWORD"
+```
+
+`IR_TX_INVERT` (default 1) flips the TX levels because the receiver output is
+active-low; set it to 0 if replayed signals don't work.
 
 ## Build, flash, monitor
 
-Requires **ESP-IDF v5.1+** exported into your shell (`. $IDF_PATH/export.sh`).
+Requires **ESP-IDF v5.1+** exported (`. $IDF_PATH/export.sh`).
 
 ```sh
-idf.py set-target esp32          # or esp32s3 / esp32c3 — your actual chip
+idf.py set-target esp32          # or esp32s3 / esp32c3 — your chip
 idf.py build
-idf.py -p /dev/ttyUSB0 flash monitor   # find the port: ls /dev/ttyUSB* /dev/ttyACM*
+idf.py -p /dev/ttyUSB0 flash monitor   # find port: ls /dev/ttyUSB* /dev/ttyACM*
 ```
 
-Exit the monitor with `Ctrl-]`.
+On boot it connects to WiFi and logs its IP: `got IP: ... open http://<ip>/`.
 
-## Reading the output
+## Use it
 
-On boot you'll see `Listening for IR on GPIO 4...`. Point the remote at the
-receiver and press a button. Each frame prints as:
+Open `http://<esp-ip>/` in a browser, or use the HTTP API:
 
+| Method & path | Action |
+|---------------|--------|
+| `GET  /api/slots` | JSON list of stored slot names |
+| `POST /api/learn?name=<slot>` | Capture the next remote frame (~12 s window) into `<slot>` |
+| `POST /api/send?name=<slot>` | Re-transmit the stored frame |
+| `POST /api/delete?name=<slot>` | Delete a slot |
+
+Slot names are max 15 chars. Workflow: set the remote to a desired state
+(e.g. cool 22 °C, fan auto) → `learn?name=cool_22` → press the button at the
+receiver → later `send?name=cool_22`.
+
+```sh
+curl -X POST "http://<esp-ip>/api/learn?name=cool_22"
+curl -X POST "http://<esp-ip>/api/send?name=cool_22"
 ```
-=== frame: 99 symbols ===
-+4500 -4400 +560 -560 +560 -1680 ...
-raw[198] = {4500,4400,560,560,560,1680,...}
+
+## Home Assistant
+
+Each remote state is a slot; wire them up as REST commands:
+
+```yaml
+rest_command:
+  ac_send:
+    url: "http://<esp-ip>/api/send?name={{ slot }}"
+    method: POST
+# then: service rest_command.ac_send  with  data: { slot: cool_22 }
 ```
 
-- `+t` = mark (carrier on), `-t` = space (carrier off), in **microseconds**.
-- `raw[]` is a flat duration list, handy for pasting into analysis notes.
+Expose buttons/scripts per slot, or model on/off + a few presets. (A full
+climate entity would require decoding the protocol — see below.)
 
-The same button should produce a consistent timing array; different buttons
-differ. If nothing prints: check wiring and the GPIO number, and confirm OUT
-sits at ~3.3 V when idle.
+## Notes & limits
 
-## Long AC frames
+- **Raw replay**: each slot is one complete remote state, not a parameterised
+  thermostat. AC remotes send full state per frame, so "set 22°" means learning a
+  `cool_22` state. Learn one slot per state you care about.
+- **Long frames**: stored frames are capped at `IR_FRAME_MAX` (300 symbols).
+  Raise it if a frame is truncated.
+- **Couldn't be compiled here** (no ESP-IDF on this machine) — expect to tune
+  GPIOs, `IR_TX_INVERT`, and carrier duty on real hardware.
 
-AC remotes send long frames. The hardware RMT block is small (64 symbols) and the
-classic ESP32 has no RMT DMA, so the firmware **stitches** partial chunks together
-until the frame ends — this works on any chip. If you're on an **ESP32-S3 / C6**,
-you can instead capture a whole frame in one shot: enable `cfg.flags.with_dma` and
-raise `IR_MEM_SYMBOLS` (see comments in [main/ir_capture.c](main/ir_capture.c)).
-If a frame is truncated, increase `IR_FRAME_MAX`.
+## Next steps
 
-## Next steps (not in this project)
-
-- Decode the timings into the AC protocol's bitstream / state.
-- Add IR **transmit** (RMT TX with a 38 kHz carrier) to replay/control the AC.
+- Decode the captured timings into the AC's actual protocol to build a real
+  climate/thermostat entity (then a single slot can represent any temp/mode).
+- Verify TX range and add more presets.

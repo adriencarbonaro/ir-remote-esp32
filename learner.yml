@@ -1,0 +1,22 @@
+esphome:
+  name: ac-ir-learn
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: Picosound
+  password: lewifidepicosound
+
+logger:
+api:
+
+remote_receiver:
+  pin:
+    number: GPIO5
+    inverted: true
+  rmt_symbols: 192
+  receive_symbols: 512
+  idle: 25ms
+  dump: raw
